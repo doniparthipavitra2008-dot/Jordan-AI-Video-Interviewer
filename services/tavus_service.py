@@ -487,3 +487,30 @@ def extract_transcript(data: dict[str, Any]) -> str | None:
             lines.append(f"{speaker}: {content}")
 
     return "\n".join(lines) if lines else None
+
+
+
+def end_tavus_conversation(conversation_id: str) -> bool:
+    """End an active Tavus conversation using the Conversations API."""
+    if not conversation_id:
+        raise TavusServiceError("Missing Tavus conversation_id.")
+
+    api_key = _get_tavus_api_key()
+    url = f"{TAVUS_API_BASE}/v2/conversations/{conversation_id}/end"
+    headers = {"x-api-key": api_key}
+
+    try:
+        response = requests.post(url, headers=headers, timeout=30)
+    except requests.Timeout as exc:
+        raise TavusServiceError(
+            "Timed out while asking Tavus to end the conversation."
+        ) from exc
+    except requests.RequestException as exc:
+        raise TavusServiceError(
+            f"Network error while ending Tavus conversation: {exc}"
+        ) from exc
+
+    if not response.ok:
+        raise TavusServiceError(_format_http_error(response))
+
+    return True

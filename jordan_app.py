@@ -22,6 +22,7 @@ from services.resume_service import (
 from services.tavus_service import (
     TavusServiceError,
     create_tavus_conversation,
+    end_tavus_conversation,
     extract_transcript,
     extract_transcript_entries,
     get_tavus_conversation,
@@ -173,6 +174,17 @@ Also evaluate and provide:
 - mistakes: a list of important factual, technical, communication, or reasoning mistakes; use an empty list if none are evident
 - suggestions: a list of practical personalized improvement suggestions
 - summary: a concise final evaluation covering communication, answer relevance, clarity, problem-solving, and professional attitude
+- score_explanations: an object with keys overall_score, communication_score, technical_score, answer_quality_score; each value briefly explains the score using transcript evidence
+- question_analysis: a list of objects, one for each clearly identifiable Jordan question and the candidate's corresponding answer, with keys: question, answer, score (0-100 integer), feedback, improved_answer, score_reason
+- learning_roadmap: a list of 3 to 5 practical learning actions prioritized from the candidate's demonstrated gaps
+
+Question analysis rules:
+- Pair only actual Jordan questions with the candidate's actual subsequent answer from the transcript.
+- Do not invent, paraphrase into a different question, or create an answer if the transcript does not contain one.
+- Skip unanswered questions and incomplete exchanges.
+- improved_answer must be a sample stronger response based only on facts already stated by the candidate. If the candidate gave too little information to improve safely, say what information is missing instead of inventing personal experience.
+- score_reason must briefly explain the question score with evidence from that answer.
+- If no reliable question-answer pairs can be identified, return an empty question_analysis list.
 
 Rules:
 - Evaluate according to the selected job role and interview type.
@@ -193,7 +205,24 @@ Required JSON keys:
   "weaknesses": [],
   "mistakes": [],
   "suggestions": [],
-  "summary": ""
+  "summary": "",
+  "score_explanations": {{
+    "overall_score": "",
+    "communication_score": "",
+    "technical_score": "",
+    "answer_quality_score": ""
+  }},
+  "question_analysis": [
+    {{
+      "question": "",
+      "answer": "",
+      "score": 0,
+      "feedback": "",
+      "improved_answer": "",
+      "score_reason": ""
+    }}
+  ],
+  "learning_roadmap": []
 }}
 
 ACTUAL INTERVIEW TRANSCRIPT:
@@ -230,6 +259,44 @@ ACTUAL INTERVIEW TRANSCRIPT:
         report[key] = [str(item) for item in value if str(item).strip()]
 
     report["summary"] = str(report.get("summary", "No summary was returned."))
+
+    # Normalize optional detailed feedback so older or partial Gemini responses
+    # cannot break the Results Dashboard.
+    explanations = report.get("score_explanations", {})
+    if not isinstance(explanations, dict):
+        explanations = {}
+    report["score_explanations"] = {
+        key: str(explanations.get(key, "Not enough transcript evidence to explain this score."))
+        for key in score_keys
+    }
+
+    question_analysis = report.get("question_analysis", [])
+    if not isinstance(question_analysis, list):
+        question_analysis = []
+    normalized_questions = []
+    for item in question_analysis:
+        if not isinstance(item, dict):
+            continue
+        try:
+            question_score = max(0, min(100, int(float(item.get("score", 0)))))
+        except (TypeError, ValueError):
+            question_score = 0
+        normalized_questions.append({
+            "question": str(item.get("question", "")),
+            "answer": str(item.get("answer", "")),
+            "score": question_score,
+            "feedback": str(item.get("feedback", "")),
+            "improved_answer": str(item.get("improved_answer", "")),
+            "score_reason": str(item.get("score_reason", "")),
+        })
+    report["question_analysis"] = normalized_questions
+
+    roadmap = report.get("learning_roadmap", [])
+    if isinstance(roadmap, str):
+        roadmap = [roadmap] if roadmap.strip() else []
+    if not isinstance(roadmap, list):
+        roadmap = [str(roadmap)]
+    report["learning_roadmap"] = [str(item) for item in roadmap if str(item).strip()]
     return report
 
 
@@ -260,6 +327,7 @@ SESSION_DEFAULTS = {
     "interview_transcript": None,
     "evaluation_started": False,
     "transcript_wait_attempts": 0,
+    "end_interview_requested": False,
     "interview_report": None,
     "evaluation_error": None,
 }
@@ -829,6 +897,7 @@ def _reset_tavus_connection_state() -> None:
     st.session_state.session_id = None
     st.session_state.interview_started_at = None
     st.session_state.transcript_wait_attempts = 0
+    st.session_state.end_interview_requested = False
 
 
 def render_interview_page() -> None:
@@ -1027,20 +1096,49 @@ def render_interview_page() -> None:
                         finalize_tavus_interview(entries, "")
                         st.rerun(scope="app")
         else:
-            st.info(
-                "🎥 Your interview with Jordan is in progress. "
-                "When you end the call in the video window above, your transcript and "
-                "Gemini evaluation will load automatically."
-            )
-            status_col, btn_col = st.columns([3.5, 1.5])
+            if st.session_state.end_interview_requested:
+                st.info(
+                    "⏳ End request sent to Tavus. Waiting for the conversation to close "
+                    "and the final transcript to become available..."
+                )
+            else:
+                st.info(
+                    "🎥 Your interview with Jordan is in progress. When you are ready, "
+                    "click **End Interview & Get Results** below. The app will ask Tavus "
+                    "to end the call, then retrieve your transcript and start Gemini evaluation."
+                )
+
+            status_col, check_col, end_col = st.columns([2.5, 1.2, 2.0])
             with status_col:
                 st.caption(
                     f"Tavus conversation status: {status or 'active'} • Auto-checking every 5s"
                 )
-            with btn_col:
-                if st.button("🔄 Check Status Now", use_container_width=True):
-                    # Clicking inside @st.fragment already triggers an immediate fragment rerun.
+            with check_col:
+                if st.button(
+                    "🔄 Check Status Now",
+                    key="check_tavus_status_active",
+                    use_container_width=True,
+                ):
+                    # The fragment reruns immediately and checks the status again.
                     pass
+            with end_col:
+                if not st.session_state.end_interview_requested:
+                    if st.button(
+                        "⏹ End Interview & Get Results",
+                        key="end_interview_and_get_results",
+                        type="primary",
+                        use_container_width=True,
+                    ):
+                        try:
+                            with st.spinner("Sending end request to Tavus..."):
+                                end_tavus_conversation(conversation_id)
+                            st.session_state.end_interview_requested = True
+                            st.success("End request sent. Preparing your interview results...")
+                            st.rerun(scope="app")
+                        except TavusServiceError as exc:
+                            st.error(f"Could not end the Tavus interview: {exc}")
+                        except Exception as exc:
+                            st.error(f"Unexpected error ending the interview: {exc}")
 
     poll_tavus_interview_status()
 
@@ -1279,6 +1377,75 @@ def _render_resume_evaluation_section(details: dict, report: dict) -> None:
         """,
         unsafe_allow_html=True,
     )
+
+
+def _build_interview_report_pdf(details, report, transcript, interview_date, duration_secs):
+    """Create a downloadable PDF report. Requires the reportlab package."""
+    from io import BytesIO
+    from xml.sax.saxutils import escape
+    from reportlab.lib import colors
+    from reportlab.lib.enums import TA_CENTER
+    from reportlab.lib.pagesizes import A4
+    from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
+    from reportlab.lib.units import mm
+    from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle, KeepTogether
+
+    buffer = BytesIO()
+    doc = SimpleDocTemplate(
+        buffer, pagesize=A4, rightMargin=17 * mm, leftMargin=17 * mm,
+        topMargin=16 * mm, bottomMargin=16 * mm,
+        title="Jordan AI Interview Evaluation Report",
+    )
+    styles = getSampleStyleSheet()
+    styles.add(ParagraphStyle(name="ReportTitle", parent=styles["Title"], alignment=TA_CENTER, textColor=colors.HexColor("#173B70"), spaceAfter=8))
+    styles.add(ParagraphStyle(name="SectionHeading", parent=styles["Heading2"], textColor=colors.HexColor("#173B70"), spaceBefore=12, spaceAfter=6))
+    styles.add(ParagraphStyle(name="SmallBody", parent=styles["BodyText"], fontSize=8.5, leading=12, spaceAfter=4))
+
+    def para(value, style="SmallBody"):
+        return Paragraph(escape(str(value or "—")).replace("\n", "<br/>"), styles[style])
+
+    story = [para("Jordan – AI Interview Evaluation Report", "ReportTitle")]
+    meta = [
+        [para("Candidate", "Heading4"), para(details.get("name", "Not provided"))],
+        [para("Role", "Heading4"), para(details.get("role", "Not provided"))],
+        [para("Interview", "Heading4"), para(details.get("interview_type", "Not provided"))],
+        [para("Difficulty", "Heading4"), para(details.get("difficulty", "Not provided"))],
+        [para("Date", "Heading4"), para(interview_date or "Not recorded")],
+        [para("Duration", "Heading4"), para(f"{duration_secs // 60:02d}:{duration_secs % 60:02d}" if duration_secs else "Not recorded")],
+    ]
+    table = Table(meta, colWidths=[35 * mm, 130 * mm])
+    table.setStyle(TableStyle([("BACKGROUND", (0,0), (0,-1), colors.HexColor("#EAF1FB")), ("GRID", (0,0), (-1,-1), 0.35, colors.HexColor("#CBD5E1")), ("VALIGN", (0,0), (-1,-1), "TOP"), ("PADDING", (0,0), (-1,-1), 6)]))
+    story.extend([table, Spacer(1, 8), para("Performance Scores", "SectionHeading")])
+    score_rows = [["Assessment", "Score / 100"]]
+    for label, key in [("Overall", "overall_score"), ("Communication", "communication_score"), ("Technical", "technical_score"), ("Answer Quality", "answer_quality_score")]:
+        score_rows.append([label, str(report.get(key, 0))])
+    score_table = Table(score_rows, colWidths=[120 * mm, 45 * mm])
+    score_table.setStyle(TableStyle([("BACKGROUND", (0,0), (-1,0), colors.HexColor("#173B70")), ("TEXTCOLOR", (0,0), (-1,0), colors.white), ("GRID", (0,0), (-1,-1), 0.35, colors.HexColor("#CBD5E1")), ("PADDING", (0,0), (-1,-1), 6)]))
+    story.extend([score_table, para("Evaluation Summary", "SectionHeading"), para(report.get("summary", ""))])
+
+    for title, key in [("Score Explanations", "score_explanations"), ("Strengths", "strengths"), ("Areas to Improve", "weaknesses"), ("Mistakes", "mistakes"), ("Suggestions", "suggestions"), ("Personalized Learning Roadmap", "learning_roadmap")]:
+        story.append(para(title, "SectionHeading"))
+        value = report.get(key, {})
+        if isinstance(value, dict):
+            for label, explanation in value.items():
+                story.append(para(f"{label.replace('_', ' ').title()}: {explanation}"))
+        elif isinstance(value, list) and value:
+            for entry in value:
+                story.append(para("• " + str(entry)))
+        else:
+            story.append(para("No items available."))
+
+    questions = report.get("question_analysis", [])
+    if questions:
+        story.append(para("Question-by-Question Analysis", "SectionHeading"))
+        for index, item in enumerate(questions, 1):
+            block = [para(f"Question {index} – {item.get('score', 0)}/100", "Heading3"), para("Question: " + item.get("question", "")), para("Your answer: " + item.get("answer", "")), para("Feedback: " + item.get("feedback", "")), para("Score explanation: " + item.get("score_reason", "")), para("Suggested stronger answer: " + item.get("improved_answer", ""))]
+            story.append(KeepTogether(block))
+
+    if transcript:
+        story.extend([para("Interview Transcript", "SectionHeading"), para(transcript)])
+    doc.build(story)
+    return buffer.getvalue()
 
 
 def render_results_page() -> None:
@@ -1525,7 +1692,67 @@ def render_results_page() -> None:
         "No additional suggestions were returned.",
     )
 
-    # 6. Organized Interview Transcript
+    # 6. Explain the scores
+    explanations = report.get("score_explanations", {})
+    if explanations:
+        st.markdown('<div class="section-header"><div class="section-kicker">Transparent Evaluation</div><h3 class="section-title">Why You Received These Scores</h3></div>', unsafe_allow_html=True)
+        explanation_labels = [
+            ("Overall Performance", "overall_score"),
+            ("Communication", "communication_score"),
+            ("Technical Knowledge", "technical_score"),
+            ("Answer Quality", "answer_quality_score"),
+        ]
+        for label, key in explanation_labels:
+            with st.expander(label):
+                st.write(explanations.get(key, "Not enough transcript evidence to explain this score."))
+
+    # 7. Question-by-question analysis
+    question_items = report.get("question_analysis", [])
+    st.markdown('<div class="section-header"><div class="section-kicker">Answer Review</div><h3 class="section-title">Question-by-Question Analysis</h3></div>', unsafe_allow_html=True)
+    if question_items:
+        for index, item in enumerate(question_items, 1):
+            with st.expander(f"Question {index} · Score {item.get('score', 0)}/100", expanded=(index == 1)):
+                st.markdown("**Jordan's question**")
+                st.write(item.get("question") or "Not available")
+                st.markdown("**Your answer**")
+                st.write(item.get("answer") or "Not available")
+                st.markdown("**Feedback**")
+                st.write(item.get("feedback") or "No feedback returned.")
+                st.markdown("**Why this score?**")
+                st.write(item.get("score_reason") or "No score explanation returned.")
+                st.markdown("**Suggested stronger answer**")
+                st.info(item.get("improved_answer") or "No alternative answer was generated.")
+    else:
+        st.info("Question-wise feedback was not available for this transcript. The overall evaluation below is still available.")
+
+    # 8. Personalized learning roadmap
+    st.markdown('<div class="section-header"><div class="section-kicker">Next Steps</div><h3 class="section-title">Your Learning Roadmap</h3></div>', unsafe_allow_html=True)
+    roadmap_items = report.get("learning_roadmap", [])
+    if roadmap_items:
+        for index, item in enumerate(roadmap_items, 1):
+            st.markdown(f"**{index}.** {item}")
+    else:
+        st.info("No learning roadmap was returned. Use the personalized suggestions above as your next steps.")
+
+    # 9. Downloadable PDF evaluation report
+    st.markdown('<div class="section-header"><div class="section-kicker">Take It With You</div><h3 class="section-title">Download Interview Report</h3></div>', unsafe_allow_html=True)
+    try:
+        pdf_bytes = _build_interview_report_pdf(
+            details, report, st.session_state.interview_transcript or "",
+            interview_date, duration_secs,
+        )
+        safe_name = re.sub(r"[^A-Za-z0-9_-]+", "_", str(details.get("name", "Candidate"))).strip("_") or "Candidate"
+        st.download_button(
+            "⬇️ Download Evaluation as PDF", data=pdf_bytes,
+            file_name=f"Jordan_Interview_Report_{safe_name}.pdf",
+            mime="application/pdf", use_container_width=True,
+        )
+    except ImportError:
+        st.warning("PDF export needs the reportlab package. Add 'reportlab' to requirements.txt and redeploy the app.")
+    except Exception as exc:
+        st.warning(f"The PDF report could not be generated: {exc}")
+
+    # 10. Organized Interview Transcript
     if st.session_state.interview_transcript:
         with st.expander("💬 View Organized Interview Transcript", expanded=False):
             turns = _parse_transcript_turns(st.session_state.interview_transcript)
